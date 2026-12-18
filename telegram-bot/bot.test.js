@@ -6,10 +6,12 @@ const bots = [];
 const children = [];
 mock.module("node-telegram-bot-api", () => ({
   default: class {
-    constructor() {
+    constructor(token, options) {
+      this.options = options;
       this.handlers = {};
       bots.push(this);
     }
+    async getUpdates() { return []; }
     on(event, fn) {
       (this.handlers[event] ??= []).push(fn);
     }
@@ -56,4 +58,25 @@ test("the SMS code sent while the business sync waits goes to the sync's stdin, 
 
   await emit("message", { chat, from, message_id: 4, text: "123456" });
   expect(child.stdin.written).toBe("240977\n");
+});
+
+test("empty successful polls reset the delay and error streak", async () => {
+  const bot = bots[0];
+  const error = Object.assign(new Error("gateway"), { response: { statusCode: 502 } });
+  for (let i = 0; i < 12; i++) await emit("polling_error", error);
+  expect(bot.options.polling.interval).toBe(60000);
+  expect(await bot.getUpdates()).toEqual([]);
+  expect(bot.options.polling.interval).toBe(300);
+  await emit("polling_error", error);
+  expect(bot.options.polling.interval).toBe(1000);
+  await bot.getUpdates();
+});
+
+test("respect Telegram retry_after even above the local cap", async () => {
+  const error = Object.assign(new Error("limit"), {
+    response: { statusCode: 429, body: { parameters: { retry_after: 90 } } },
+  });
+  await emit("polling_error", error);
+  expect(bots[0].options.polling.interval).toBe(90000);
+  await bots[0].getUpdates();
 });

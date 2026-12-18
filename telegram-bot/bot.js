@@ -12,54 +12,55 @@ if (!TOKEN || !USER_ID) {
   process.exit(1);
 }
 
-logger.info('Initializing Telegram bot', {
-  userId: USER_ID,
-  tokenPrefix: TOKEN.substring(0, 10) + '...',
-});
+const POLL_INTERVAL = 300;
+const MAX_CONSECUTIVE_ERRORS = 10;
+let consecutiveErrors = 0;
+let connected = false;
 
-const bot = new TelegramBot(TOKEN, {
+class PollingBot extends TelegramBot {
+  getUpdates(...args) {
+    // Successful long polls usually return an empty array, with no message event.
+    return super.getUpdates(...args).then((updates) => {
+      if (!connected || consecutiveErrors) {
+        logger.info('Telegram polling connected', { previousErrors: consecutiveErrors });
+      }
+      connected = true;
+      consecutiveErrors = 0;
+      this.options.polling.interval = POLL_INTERVAL;
+      return updates;
+    });
+  }
+}
+
+const bot = new PollingBot(TOKEN, {
   polling: {
     autoStart: true,
-    params: {
-      timeout: 30,
-    },
+    interval: POLL_INTERVAL,
+    params: { timeout: 30 },
   },
 });
 
-// Track consecutive errors — if we can't reach Telegram after MAX_CONSECUTIVE_ERRORS,
-// exit and let Docker restart us with a clean process/connection state.
-let consecutiveErrors = 0;
-const MAX_CONSECUTIVE_ERRORS = 10;
-
 bot.on('polling_error', (error) => {
   consecutiveErrors++;
-
+  const status = error.response?.statusCode;
+  const retryAfter = Number(error.response?.body?.parameters?.retry_after);
+  const backoff = Math.min(60000, 1000 * 2 ** Math.min(consecutiveErrors - 1, 6));
+  const delay = Number.isFinite(retryAfter) && retryAfter > 0
+    ? Math.max(backoff, retryAfter * 1000)
+    : backoff;
+  bot.options.polling.interval = delay;
   logger.telegram.error('polling_error', error, {
     errorCode: error.code,
-    errorMessage: error.message,
+    status,
     consecutiveErrors,
-    maxErrors: MAX_CONSECUTIVE_ERRORS,
+    delay,
   });
 
+  // Restarting cannot fix a gateway outage or shorten Telegram's rate limit.
+  if (status === 429 || (status >= 500 && status < 600)) return;
   if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-    logger.error(`${MAX_CONSECUTIVE_ERRORS} consecutive polling errors, exiting to let Docker restart`, null, {
-      lastErrorCode: error.code,
-      lastErrorMessage: error.message,
-    });
+    logger.error('Repeated Telegram polling errors, restarting', null, { consecutiveErrors });
     process.exit(1);
-  }
-});
-
-// Reset error counter on any successful polling activity
-bot.on('message', () => {
-  if (consecutiveErrors > 0) {
-    logger.debug('Resetting error counter after successful message');
-    consecutiveErrors = 0;
-  }
-});
-bot.on('callback_query', () => {
-  if (consecutiveErrors > 0) {
-    consecutiveErrors = 0;
   }
 });
 
